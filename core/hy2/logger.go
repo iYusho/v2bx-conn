@@ -12,8 +12,12 @@ import (
 )
 
 type serverLogger struct {
-	Tag    string
-	logger *zap.Logger
+	Tag          string
+	logger       *zap.Logger
+	onConnect    func(id, source string)
+	onDisconnect func(id string)
+	onUDPRequest func(id string, sessionID uint32, source, destination string)
+	onUDPError   func(id string, sessionID uint32)
 }
 
 var logLevelMap = map[string]zapcore.Level{
@@ -47,6 +51,9 @@ var logFormatMap = map[string]zapcore.EncoderConfig{
 }
 
 func (l *serverLogger) Connect(addr net.Addr, uuid string, tx uint64) {
+	if l.onConnect != nil {
+		l.onConnect(uuid, extractIPFromAddr(addr))
+	}
 	limiterinfo, err := limiter.GetLimiter(l.Tag)
 	if err != nil {
 		l.logger.Panic("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
@@ -64,6 +71,9 @@ func (l *serverLogger) Connect(addr net.Addr, uuid string, tx uint64) {
 }
 
 func (l *serverLogger) Disconnect(addr net.Addr, uuid string, err error) {
+	if l.onDisconnect != nil {
+		l.onDisconnect(uuid)
+	}
 	l.logger.Info("client disconnected", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Error(err))
 }
 
@@ -93,6 +103,9 @@ func (l *serverLogger) TCPError(addr net.Addr, uuid, reqAddr string, err error) 
 }
 
 func (l *serverLogger) UDPRequest(addr net.Addr, uuid string, sessionId uint32, reqAddr string) {
+	if l.onUDPRequest != nil {
+		l.onUDPRequest(uuid, sessionId, extractIPFromAddr(addr), reqAddr)
+	}
 	limiterinfo, err := limiter.GetLimiter(l.Tag)
 	if err != nil {
 		l.logger.Panic("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
@@ -110,6 +123,9 @@ func (l *serverLogger) UDPRequest(addr net.Addr, uuid string, sessionId uint32, 
 }
 
 func (l *serverLogger) UDPError(addr net.Addr, uuid string, sessionId uint32, err error) {
+	if l.onUDPError != nil {
+		l.onUDPError(uuid, sessionId)
+	}
 	if err == nil {
 		l.logger.Debug("UDP closed", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint32("sessionId", sessionId))
 	} else {

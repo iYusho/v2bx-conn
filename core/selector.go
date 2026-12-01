@@ -141,6 +141,17 @@ func (s *Selector) DelUsers(users []panel.UserInfo, tag string, info *panel.Node
 	return t.(Core).DelUsers(users, tag, info)
 }
 
+func (s *Selector) SetSessionReporter(tag string, reporter SessionReporter) error {
+	t, ok := s.nodes.Load(tag)
+	if !ok {
+		return errors.New("the node is not have")
+	}
+	if r, ok := t.(SessionReportCore); ok {
+		return r.SetSessionReporter(tag, reporter)
+	}
+	return nil
+}
+
 func (s *Selector) Protocols() []string {
 	protocols := make([]string, 0)
 	for i := range s.cores {

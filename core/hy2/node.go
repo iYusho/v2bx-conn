@@ -1,10 +1,12 @@
 package hy2
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/conf"
+	vCore "github.com/InazumaV/V2bX/core"
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/spf13/viper"
 	"go.uber.org/zap"
@@ -32,18 +34,23 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 			h.Logger.Fatal("failed to parse server config", zap.Error(err))
 		}
 	}
+	hook := &HookServer{
+		Tag:                   tag,
+		logger:                h.Logger,
+		ReportMinTrafficBytes: config.ReportMinTraffic * 1024,
+	}
 	n := Hysteria2node{
 		Tag:    tag,
 		Logger: h.Logger,
 		EventLogger: &serverLogger{
-			Tag:    tag,
-			logger: h.Logger,
+			Tag:          tag,
+			logger:       h.Logger,
+			onConnect:    hook.SetSource,
+			onDisconnect: hook.DeleteSource,
+			onUDPRequest: hook.StartUDPSession,
+			onUDPError:   hook.EndUDPSession,
 		},
-		TrafficLogger: &HookServer{
-			Tag:                   tag,
-			logger:                h.Logger,
-			ReportMinTrafficBytes: config.ReportMinTraffic * 1024,
-		},
+		TrafficLogger: hook,
 	}
 
 	hyconfig, err = n.getHyConfig(info, config, &c)
@@ -64,6 +71,25 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 			}
 		}
 	}()
+	return nil
+}
+
+func (h *Hysteria2) SetSessionReporter(tag string, reporter vCore.SessionReporter) error {
+	n, ok := h.Hy2nodes[tag]
+	if !ok {
+		return fmt.Errorf("the node is not have")
+	}
+	hook, ok := n.TrafficLogger.(*HookServer)
+	if !ok {
+		return fmt.Errorf("traffic logger does not support session reports")
+	}
+	hook.SetSessionReporter(reporter)
+	hook.SetUserResolver(func(uuid string) (int, bool) {
+		h.Auth.mutex.RLock()
+		defer h.Auth.mutex.RUnlock()
+		uid, ok := h.Auth.usersMap[uuid]
+		return uid, ok && uid > 0
+	})
 	return nil
 }
 

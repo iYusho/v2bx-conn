@@ -6,6 +6,7 @@ import (
 
 	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/conf"
+	vCore "github.com/InazumaV/V2bX/core"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/features/outbound"
@@ -80,6 +81,14 @@ func (c *Xray) DelNode(tag string) error {
 	if err != nil {
 		return fmt.Errorf("remove out error: %s", err)
 	}
+	return nil
+}
+
+func (c *Xray) SetSessionReporter(tag string, reporter vCore.SessionReporter) error {
+	if c.dispatcher == nil {
+		return fmt.Errorf("xray dispatcher is not started")
+	}
+	c.dispatcher.SetSessionReporter(tag, reporter)
 	return nil
 }
 

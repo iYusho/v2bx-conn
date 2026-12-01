@@ -11,6 +11,17 @@ type AddUsersParams struct {
 	*panel.NodeInfo
 }
 
+// SessionReporter receives a completed proxy connection. Implementations may
+// invoke it from connection goroutines, so callers must be concurrency-safe.
+type SessionReporter func(panel.SessionEvent)
+
+// SessionReportCore is implemented by cores that can expose connection audit
+// records. It is intentionally separate from Core so third-party cores remain
+// source-compatible.
+type SessionReportCore interface {
+	SetSessionReporter(tag string, reporter SessionReporter) error
+}
+
 type Core interface {
 	Start() error
 	Close() error

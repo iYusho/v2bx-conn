@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 
+	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/common/format"
 	"github.com/InazumaV/V2bX/common/rate"
 
@@ -20,7 +22,57 @@ import (
 var _ adapter.ConnectionTracker = (*HookServer)(nil)
 
 type HookServer struct {
-	counter sync.Map //map[string]*counter.TrafficCounter
+	counter     sync.Map //map[string]*counter.TrafficCounter
+	reporterMu  sync.RWMutex
+	reporters   map[string]func(panel.SessionEvent)
+	uidResolver func(tag, uuid string) (int, bool)
+}
+
+func (h *HookServer) SetSessionReporter(tag string, reporter func(panel.SessionEvent)) {
+	h.reporterMu.Lock()
+	defer h.reporterMu.Unlock()
+	if h.reporters == nil {
+		h.reporters = make(map[string]func(panel.SessionEvent))
+	}
+	if reporter == nil {
+		delete(h.reporters, tag)
+		return
+	}
+	h.reporters[tag] = reporter
+}
+
+func (h *HookServer) SetUserResolver(resolver func(tag, uuid string) (int, bool)) {
+	h.reporterMu.Lock()
+	h.uidResolver = resolver
+	h.reporterMu.Unlock()
+}
+
+func (h *HookServer) sessionReporter(tag, uuid string) (int, func(panel.SessionEvent), bool) {
+	h.reporterMu.RLock()
+	defer h.reporterMu.RUnlock()
+	reporter := h.reporters[tag]
+	if reporter == nil || h.uidResolver == nil {
+		return 0, nil, false
+	}
+	uid, ok := h.uidResolver(tag, uuid)
+	return uid, reporter, ok && uid > 0
+}
+
+func sessionSource(addr string) string {
+	if addr == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
+}
+
+func sessionDestination(addr string) string {
+	if addr == "" {
+		return "unknown"
+	}
+	return addr
 }
 
 func (h *HookServer) ModeList() []string {
@@ -71,7 +123,22 @@ func (h *HookServer) RoutedConnection(_ context.Context, conn net.Conn, m adapte
 	} else {
 		t = c.(*counter.TrafficCounter)
 	}
-	conn = counter.NewConnCounter(conn, t.GetCounter(m.User))
+	uid, reporter, report := h.sessionReporter(m.Inbound, m.User)
+	started := time.Now()
+	destination := sessionDestination(m.Destination.AddrString())
+	protocol := m.Protocol
+	conn = counter.NewSessionConn(conn, t.GetCounter(m.User), func(up, down int64) {
+		if !report {
+			return
+		}
+		event := panel.SessionEvent{
+			EventID: panel.NewSessionEventID(), UserID: uid,
+			StartedAtMS: started.UnixMilli(), EndedAtMS: time.Now().UnixMilli(),
+			SourceIP: sessionSource(m.Source.Addr.String()), Destination: destination,
+			Protocol: protocol, Network: "tcp", UploadBytes: up, DownloadBytes: down,
+		}
+		reporter(event)
+	})
 	return conn
 }
 
@@ -119,6 +186,21 @@ func (h *HookServer) RoutedPacketConnection(_ context.Context, conn N.PacketConn
 	} else {
 		t = c.(*counter.TrafficCounter)
 	}
-	conn = counter.NewPacketConnCounter(conn, t.GetCounter(m.User))
+	uid, reporter, report := h.sessionReporter(m.Inbound, m.User)
+	started := time.Now()
+	destination := sessionDestination(m.Destination.AddrString())
+	protocol := m.Protocol
+	conn = counter.NewSessionPacketConn(conn, t.GetCounter(m.User), func(up, down int64) {
+		if !report {
+			return
+		}
+		event := panel.SessionEvent{
+			EventID: panel.NewSessionEventID(), UserID: uid,
+			StartedAtMS: started.UnixMilli(), EndedAtMS: time.Now().UnixMilli(),
+			SourceIP: sessionSource(m.Source.Addr.String()), Destination: destination,
+			Protocol: protocol, Network: "udp", UploadBytes: up, DownloadBytes: down,
+		}
+		reporter(event)
+	})
 	return conn
 }

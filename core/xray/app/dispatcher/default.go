@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/common/counter"
 	"github.com/InazumaV/V2bX/common/rate"
 	"github.com/InazumaV/V2bX/limiter"
@@ -102,13 +103,16 @@ func (r *cachedReader) Interrupt() {
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
-	ohm          outbound.Manager
-	router       routing.Router
-	policy       policy.Manager
-	stats        stats.Manager
-	fdns         dns.FakeDNSEngine
-	Counter      sync.Map
-	LinkManagers sync.Map // map[string]*LinkManager
+	ohm              outbound.Manager
+	router           routing.Router
+	policy           policy.Manager
+	stats            stats.Manager
+	fdns             dns.FakeDNSEngine
+	Counter          sync.Map
+	LinkManagers     sync.Map // map[string]*LinkManager
+	sessionMu        sync.RWMutex
+	sessionReporters map[string]func(panel.SessionEvent)
+	userResolver     func(tag, email string) (int, bool)
 }
 
 func init() {
@@ -132,7 +136,39 @@ func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router rou
 	d.router = router
 	d.policy = pm
 	d.stats = sm
+	d.sessionReporters = make(map[string]func(panel.SessionEvent))
 	return nil
+}
+
+func (d *DefaultDispatcher) SetSessionReporter(tag string, reporter func(panel.SessionEvent)) {
+	d.sessionMu.Lock()
+	defer d.sessionMu.Unlock()
+	if d.sessionReporters == nil {
+		d.sessionReporters = make(map[string]func(panel.SessionEvent))
+	}
+	if reporter == nil {
+		delete(d.sessionReporters, tag)
+		return
+	}
+	d.sessionReporters[tag] = reporter
+}
+
+func (d *DefaultDispatcher) SetUserResolver(resolver func(tag, email string) (int, bool)) {
+	d.sessionMu.Lock()
+	d.userResolver = resolver
+	d.sessionMu.Unlock()
+}
+
+func (d *DefaultDispatcher) sessionReporter(tag string) func(panel.SessionEvent) {
+	d.sessionMu.RLock()
+	defer d.sessionMu.RUnlock()
+	return d.sessionReporters[tag]
+}
+
+func (d *DefaultDispatcher) sessionUserResolver() func(tag, email string) (int, bool) {
+	d.sessionMu.RLock()
+	defer d.sessionMu.RUnlock()
+	return d.userResolver
 }
 
 // Type implements common.HasType.
@@ -148,7 +184,7 @@ func (*DefaultDispatcher) Start() error {
 // Close implements common.Closable.
 func (*DefaultDispatcher) Close() error { return nil }
 
-func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*transport.Link, *transport.Link, *limiter.Limiter, error) {
+func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*transport.Link, *transport.Link, *limiter.Limiter, *sessionTracker, error) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
@@ -179,7 +215,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
+			return nil, nil, nil, nil, errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
 		w, reject := limit.CheckLimit(user.Email,
@@ -192,7 +228,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
+			return nil, nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
 		var lm *LinkManager
 		if lmloaded, ok := d.LinkManagers.Load(user.Email); !ok {
@@ -235,7 +271,12 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 		}
 	}
 
-	return inboundLink, outboundLink, limit, nil
+	tag := ""
+	if inbound := session.InboundFromContext(ctx); inbound != nil {
+		tag = inbound.Tag
+	}
+	tracker := makeSessionTracker(ctx, network, d.sessionUserResolver(), d.sessionReporter(tag))
+	return inboundLink, outboundLink, limit, tracker, nil
 }
 
 func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResult, request session.SniffingRequest, destination net.Destination) bool {
@@ -302,18 +343,27 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 		ctx = session.ContextWithContent(ctx, content)
 	}
 	sniffingRequest := content.SniffingRequest
-	inbound, outbound, l, err := d.getLink(ctx, destination.Network)
+	inbound, outbound, l, tracker, err := d.getLink(ctx, destination.Network)
 	if err != nil {
 		return nil, err
 	}
+	if tracker != nil {
+		tracker.setTarget(destination, "")
+	}
 	if !sniffingRequest.Enabled {
-		go d.routedDispatch(ctx, outbound, destination, l, "")
+		if tracker != nil {
+			wrapSessionLink(outbound, tracker)
+		}
+		go d.routedDispatch(ctx, outbound, destination, l, "", tracker)
 	} else {
 		go func() {
 			cReader := &cachedReader{
 				reader: outbound.Reader.(*pipe.Reader),
 			}
 			outbound.Reader = cReader
+			if tracker != nil {
+				wrapSessionLink(outbound, tracker)
+			}
 			result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
 			if err == nil {
 				content.Protocol = result.Protocol()
@@ -336,7 +386,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 					ob.Target = destination
 				}
 			}
-			d.routedDispatch(ctx, outbound, destination, l, content.Protocol)
+			d.routedDispatch(ctx, outbound, destination, l, content.Protocol, tracker)
 		}()
 	}
 	return inbound, nil
@@ -359,6 +409,14 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	if content == nil {
 		content = new(session.Content)
 		ctx = session.ContextWithContent(ctx, content)
+	}
+	tag := ""
+	if inbound := session.InboundFromContext(ctx); inbound != nil {
+		tag = inbound.Tag
+	}
+	tracker := makeSessionTracker(ctx, destination.Network, d.sessionUserResolver(), d.sessionReporter(tag))
+	if tracker != nil {
+		tracker.setTarget(destination, "")
 	}
 
 	sessionInbound := session.InboundFromContext(ctx)
@@ -426,10 +484,13 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			Writer:  outbound.Writer,
 		}
 	}
+	if tracker != nil {
+		wrapSessionLink(outbound, tracker)
+	}
 
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
-		d.routedDispatch(ctx, outbound, destination, limit, "")
+		d.routedDispatch(ctx, outbound, destination, limit, "", tracker)
 	} else {
 		cReader := &cachedReader{
 			reader: outbound.Reader.(buf.TimeoutReader),
@@ -457,7 +518,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 				ob.Target = destination
 			}
 		}
-		d.routedDispatch(ctx, outbound, destination, limit, content.Protocol)
+		d.routedDispatch(ctx, outbound, destination, limit, content.Protocol, tracker)
 	}
 
 	return nil
@@ -519,7 +580,11 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 	return contentResult, contentErr
 }
 
-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination, l *limiter.Limiter, protocol string) {
+func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination, l *limiter.Limiter, protocol string, tracker *sessionTracker) {
+	if tracker != nil {
+		tracker.setTarget(destination, protocol)
+		defer tracker.finish()
+	}
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 

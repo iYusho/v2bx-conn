@@ -8,6 +8,12 @@ import (
 )
 
 func (c *Controller) reportUserTrafficTask() (err error) {
+	if sessionErr := c.flushSessionEvents(); sessionErr != nil {
+		log.WithFields(log.Fields{
+			"tag": c.tag,
+			"err": sessionErr,
+		}).Info("Report session events failed")
+	}
 	userTraffic, _ := c.server.GetUserTrafficSlice(c.tag, true)
 	if len(userTraffic) > 0 {
 		err = c.apiClient.ReportUserTraffic(userTraffic)
@@ -56,6 +62,22 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 	}
 
 	userTraffic = nil
+	return nil
+}
+
+func (c *Controller) flushSessionEvents() error {
+	if c.sessions == nil {
+		return nil
+	}
+	batch := c.sessions.take(200)
+	if len(batch) == 0 {
+		return nil
+	}
+	if err := c.apiClient.ReportSessionEvents(batch); err != nil {
+		c.sessions.putFront(batch)
+		return err
+	}
+	log.WithField("tag", c.tag).Infof("Report %d session events", len(batch))
 	return nil
 }
 

@@ -26,6 +26,7 @@ type Controller struct {
 	renewCertPeriodic         *task.Task
 	dynamicSpeedLimitPeriodic *task.Task
 	onlineIpReportPeriodic    *task.Task
+	sessions                  *sessionQueue
 	*conf.Options
 }
 
@@ -35,6 +36,7 @@ func NewController(server vCore.Core, api *panel.Client, config *conf.Options) *
 		server:    server,
 		Options:   config,
 		apiClient: api,
+		sessions:  &sessionQueue{},
 	}
 	return controller
 }
@@ -91,6 +93,7 @@ func (c *Controller) Start() error {
 	if err != nil {
 		return fmt.Errorf("add users error: %s", err)
 	}
+	c.registerSessionReporter()
 	log.WithField("tag", c.tag).Infof("Added %d new users", added)
 	c.info = node
 	c.startTasks(node)
@@ -115,11 +118,28 @@ func (c *Controller) Close() error {
 	if c.onlineIpReportPeriodic != nil {
 		c.onlineIpReportPeriodic.Close()
 	}
-	err := c.server.DelNode(c.tag)
-	if err != nil {
-		return fmt.Errorf("del node error: %s", err)
+	delErr := c.server.DelNode(c.tag)
+	var flushErr error
+	for c.sessions != nil && c.sessions.len() > 0 {
+		if flushErr = c.flushSessionEvents(); flushErr != nil {
+			break
+		}
+	}
+	if delErr != nil {
+		return fmt.Errorf("del node error: %s", delErr)
+	}
+	if flushErr != nil {
+		return fmt.Errorf("flush session events error: %s", flushErr)
 	}
 	return nil
+}
+
+func (c *Controller) registerSessionReporter() {
+	if reporter, ok := c.server.(vCore.SessionReportCore); ok {
+		if err := reporter.SetSessionReporter(c.tag, c.sessions.add); err != nil {
+			log.WithFields(log.Fields{"tag": c.tag, "err": err}).Warn("Register session reporter failed")
+		}
+	}
 }
 
 func (c *Controller) buildNodeTag(node *panel.NodeInfo) string {

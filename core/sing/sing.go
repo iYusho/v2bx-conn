@@ -6,6 +6,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
 
@@ -79,11 +80,9 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 	if err != nil {
 		return nil, err
 	}
-	hs := &HookServer{
-		counter: sync.Map{},
-	}
+	hs := &HookServer{counter: sync.Map{}, reporters: make(map[string]func(panel.SessionEvent))}
 	b.Router().AppendTracker(hs)
-	return &Sing{
+	sing := &Sing{
 		ctx:        b.Router().GetCtx(),
 		box:        b,
 		hookServer: hs,
@@ -93,7 +92,9 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 			uidMap: make(map[string]int),
 		},
 		nodeReportMinTrafficBytes: make(map[string]int64),
-	}, nil
+	}
+	hs.SetUserResolver(sing.userID)
+	return sing, nil
 }
 
 func (b *Sing) Start() error {
@@ -119,4 +120,16 @@ func (b *Sing) Protocols() []string {
 
 func (b *Sing) Type() string {
 	return "sing"
+}
+
+func (b *Sing) SetSessionReporter(tag string, reporter vCore.SessionReporter) error {
+	b.hookServer.SetSessionReporter(tag, reporter)
+	return nil
+}
+
+func (b *Sing) userID(tag, uuid string) (int, bool) {
+	b.users.mapLock.RLock()
+	defer b.users.mapLock.RUnlock()
+	uid, ok := b.users.uidMap[uuid]
+	return uid, ok && uid > 0
 }

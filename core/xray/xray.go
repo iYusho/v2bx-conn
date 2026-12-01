@@ -189,6 +189,12 @@ func (c *Xray) Start() error {
 	c.ihm = c.Server.GetFeature(inbound.ManagerType()).(inbound.Manager)
 	c.ohm = c.Server.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	c.dispatcher = c.Server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	c.dispatcher.SetUserResolver(func(tag, email string) (int, bool) {
+		c.users.mapLock.RLock()
+		defer c.users.mapLock.RUnlock()
+		uid, ok := c.users.uidMap[email]
+		return uid, ok && uid > 0
+	})
 	return nil
 }
 
