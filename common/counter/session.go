@@ -157,6 +157,11 @@ func NewSessionPacketConn(conn network.PacketConn, aggregate *TrafficStorage, on
 	return &SessionPacketConn{PacketConn: conn, aggregate: aggregate, onClose: onClose}
 }
 
+// Upstream exposes the underlying connection's packet headroom requirements.
+func (c *SessionPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
 func (c *SessionPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 	destination, err := c.PacketConn.ReadPacket(buffer)
 	if err == nil && buffer.Len() > 0 {
